@@ -1,0 +1,12 @@
+node_modules
+data
+_tmp_*
+src
+tests
+.git
+.gitignore
+.env
+.env.*
+*.md
+LICENSE
+docker-compose.yml

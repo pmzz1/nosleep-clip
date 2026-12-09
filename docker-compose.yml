@@ -1,0 +1,28 @@
+services:
+  nosleep-clip:
+    build: .
+    image: nosleep-clip:latest
+    container_name: nosleep_clip
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    pids_limit: 64
+    ports:
+      - "127.0.0.1:3008:3008"
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=3008
+      - STORAGE_DIR=/data/blobs
+      - MAX_FILE_BYTES=524288000
+      - MAX_TOTAL_STORAGE_BYTES=5368709120
+      - DEFAULT_TTL_SECONDS=3600
+    volumes:
+      - ./data:/data

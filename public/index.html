@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>nosleep-clip</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23FFD000'/%3E%3Crect x='2' y='2' width='28' height='28' fill='none' stroke='%23111115' stroke-width='4'/%3E%3Crect x='9' y='9' width='14' height='14' fill='%23111115'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css?v=2.0.0">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+
+    <section id="entry-view" class="entry-view">
+      <header class="entry-head">
+        <h1 class="brand">nosleep-clip</h1>
+      </header>
+
+      <div class="entry-grid">
+        <form id="passphrase-form" class="panel entry-card">
+          <input
+            id="passphrase-input"
+            class="field"
+            type="password"
+            name="passphrase"
+            autocomplete="off"
+            maxlength="128"
+            placeholder="口令"
+            aria-label="口令"
+            required
+          >
+          <button type="submit" class="btn btn-primary">进入</button>
+        </form>
+
+        <div class="panel entry-card">
+          <button id="random-btn" type="button" class="btn btn-accent">新建随机房</button>
+        </div>
+
+        <form id="flash-form" class="panel entry-card">
+          <input
+            id="flash-input"
+            class="field field-code"
+            type="text"
+            name="code"
+            inputmode="numeric"
+            autocomplete="off"
+            maxlength="4"
+            pattern="\d{4}"
+            placeholder="4位闪连码"
+            aria-label="闪连码"
+            required
+          >
+          <button type="submit" class="btn btn-secondary">闪连</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="room-view" class="room-view" hidden>
+      <header class="panel room-header">
+        <div class="room-meta">
+          <code id="room-label" class="room-badge">#000000</code>
+          <span id="room-peers" class="room-stat">1 台</span>
+          <code id="room-timer" class="room-stat">60:00</code>
+        </div>
+
+        <div class="room-ttl-group" role="group" aria-label="TTL">
+          <button type="button" class="btn btn-ttl" data-ttl="900">15m</button>
+          <button type="button" class="btn btn-ttl" data-ttl="3600">1h</button>
+          <button type="button" class="btn btn-ttl" data-ttl="21600">6h</button>
+          <button type="button" class="btn btn-ttl" data-ttl="86400">24h</button>
+          <button type="button" id="extend-ttl-btn" class="btn">+1h</button>
+        </div>
+
+        <div class="room-actions">
+          <button type="button" id="share-btn" class="btn btn-accent">加设备</button>
+          <button type="button" id="lock-btn" class="btn" aria-pressed="false">锁房</button>
+          <button type="button" id="destroy-btn" class="btn btn-danger">销毁</button>
+          <button type="button" id="leave-btn" class="btn">退出</button>
+        </div>
+      </header>
+
+      <section id="composer" class="panel composer">
+        <textarea
+          id="text-input"
+          class="field textarea"
+          rows="3"
+          placeholder="Ctrl+V / 文本"
+          aria-label="剪贴板文本"
+        ></textarea>
+
+        <div class="composer-actions">
+          <button type="button" id="send-btn" class="btn btn-primary">发送</button>
+          <button type="button" id="paste-btn" class="btn">粘贴</button>
+          <button type="button" id="file-btn" class="btn btn-secondary">传文件</button>
+          <input id="file-input" type="file" multiple hidden>
+        </div>
+
+        <div id="upload-status" class="upload-status" hidden>
+          <div id="upload-text" class="upload-text"></div>
+          <div class="upload-track">
+            <div id="upload-bar" class="upload-bar"></div>
+          </div>
+        </div>
+      </section>
+
+      <main id="items-list" class="items-list" aria-live="polite"></main>
+    </section>
+
+    <div id="share-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="share-modal-title" hidden>
+      <div class="panel modal-card">
+        <div class="modal-head">
+          <span id="share-modal-title" class="modal-title">加设备</span>
+          <button type="button" id="close-modal-btn" class="btn">关闭</button>
+        </div>
+
+        <div id="share-locked" class="share-locked" hidden>已锁</div>
+
+        <div id="share-unlocked" class="share-body" hidden>
+          <div class="flash-row">
+            <code id="modal-flash-code" class="flash-code">----</code>
+            <code id="modal-flash-timer" class="flash-timer">60s</code>
+            <button type="button" id="refresh-flash-btn" class="btn">刷新</button>
+          </div>
+          <div class="qr-box">
+            <canvas id="qr-canvas" width="240" height="240"></canvas>
+          </div>
+          <button type="button" id="copy-link-btn" class="btn">复制链接</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/crypto.min.js?v=2.0.0" defer></script>
+  <script src="/qrcode.min.js?v=2.0.0" defer></script>
+  <script src="/app.js?v=2.0.0" defer></script>
+</body>
+</html>

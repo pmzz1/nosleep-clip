@@ -1,0 +1,24 @@
+{
+  "name": "nosleep-clip",
+  "version": "2.0.0",
+  "description": "Zero-knowledge end-to-end encrypted multi-device clipboard & chunked file transfer (Argon2id + CPace-Ristretto255 PAKE + AES-256-GCM)",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "build:crypto": "esbuild src/crypto_entry.mjs --bundle --minify --format=iife --target=es2020 --outfile=public/crypto.min.js",
+    "test": "node tests/verify_e2ee.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@noble/curves": "^2.0.1",
+    "@noble/hashes": "^2.0.1",
+    "esbuild": "^0.25.0",
+    "hash-wasm": "^4.12.0"
+  }
+}
