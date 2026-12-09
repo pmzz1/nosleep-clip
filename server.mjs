@@ -25,21 +25,27 @@ const HOST = process.env.HOST || '0.0.0.0';
 const STORAGE_DIR = path.resolve(process.env.STORAGE_DIR || '/data/blobs');
 const PUBLIC_DIR = path.resolve(process.env.PUBLIC_DIR || path.join(__dirname, 'public'));
 
-// Allow slight ciphertext overhead (16-byte AES-GCM tag per chunk) above 500 MB nominal plain file size
-const MAX_PLAIN_FILE_BYTES = envInt('MAX_FILE_BYTES', 524288000); // 500 MB
-const MAX_FILE_BYTES = MAX_PLAIN_FILE_BYTES + 4096 * 16;
-const MAX_TOTAL_STORAGE_BYTES = envInt('MAX_TOTAL_STORAGE_BYTES', 5368709120); // 5 GB
-const MAX_TEXT_PLAIN_BYTES = envInt('MAX_TEXT_BYTES', 524288); // 512 KB
+// Allow slight ciphertext overhead (16-byte AES-GCM tag per chunk) above nominal plain file limits
+const MAX_PLAIN_FILE_BYTES = envInt('MAX_FILE_BYTES', 2147483648); // 2 GiB
+const MAX_FILE_BYTES = MAX_PLAIN_FILE_BYTES + 8192 * 16;
+const MAX_ROOM_PLAIN_FILE_BYTES = envInt('MAX_ROOM_FILE_BYTES', 4294967296); // 4 GiB per room
+const MAX_ROOM_FILE_BYTES = MAX_ROOM_PLAIN_FILE_BYTES + 16384 * 16;
+const MAX_TOTAL_STORAGE_BYTES = envInt('MAX_TOTAL_STORAGE_BYTES', 12884901888); // 12 GiB global disk pool
+const MAX_TEXT_PLAIN_BYTES = envInt('MAX_TEXT_BYTES', 1048576); // 1 MiB per text item
 const MAX_TEXT_CIPHERTEXT_B64_LEN = Math.ceil(((MAX_TEXT_PLAIN_BYTES + 256) * 4) / 3);
+const MAX_ROOM_TEXT_BYTES = envInt('MAX_ROOM_TEXT_BYTES', 16777216); // 16 MiB plain text equivalent per room
+const MAX_TOTAL_TEXT_BYTES = envInt('MAX_TOTAL_TEXT_BYTES', 268435456); // 256 MiB encrypted text RAM pool
 const MAX_META_CIPHERTEXT_B64_LEN = 16384;
 const MAX_ITEMS_PER_ROOM = envInt('MAX_ITEMS_PER_ROOM', 200);
+const MAX_ROOMS = envInt('MAX_ROOMS', 50);
+const MAX_ROOMS_PER_IP = envInt('MAX_ROOMS_PER_IP', 20);
 const DEFAULT_TTL_SECONDS = envInt('DEFAULT_TTL_SECONDS', 3600);
 const MIN_TTL_SECONDS = envInt('MIN_TTL_SECONDS', 2);
 const MAX_TTL_SECONDS = envInt('MAX_TTL_SECONDS', 86400);
-const JOIN_RATE_LIMIT_MAX = envInt('JOIN_RATE_LIMIT_MAX', 60);
+const JOIN_RATE_LIMIT_MAX = envInt('JOIN_RATE_LIMIT_MAX', 20);
 
 const MAX_CHUNK_BYTES = 10485760 + 64; // 10 MB + AES-GCM tag ceiling per PUT chunk
-const MAX_JSON_BODY_BYTES = 1572864; // 1.5 MB JSON body limit (covers base64 encrypted 512 KB text)
+const MAX_JSON_BODY_BYTES = 2097152; // 2 MiB JSON body limit (covers base64 encrypted 1 MiB text)
 const FLASH_TTL_MS = 60_000;
 const MAX_FLASH_SLOTS = 32;
 const PAKE_EXCHANGE_TIMEOUT_MS = 4500;
@@ -84,6 +90,7 @@ const flashFailBuckets = new Map();
 
 let storageUsedBytes = 0;
 let pendingReservedBytes = 0;
+let textMemoryUsedBytes = 0;
 
 // ---------------------------------------------------------------------------
 // Startup Orphan Disk Cleanup
@@ -208,7 +215,13 @@ function deleteFlashSlot(slotId) {
 function abortUpload(room, upload) {
   if (!upload || upload.state === 'aborted' || upload.state === 'done') return;
   upload.state = 'aborted';
-  pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
+  if (upload._reserved) {
+    upload._reserved = false;
+    pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
+    if (room) {
+      room.pendingFileBytes = Math.max(0, room.pendingFileBytes - upload.totalBytes);
+    }
+  }
   for (const stream of upload.activeStreams) {
     try {
       stream.destroy();
@@ -227,24 +240,45 @@ function abortUpload(room, upload) {
   }
 }
 
-function unlinkItemBlobSync(item) {
-  if (item && item.blobId) {
-    const blobPath = path.join(STORAGE_DIR, `${item.blobId}.blob`);
-    try {
-      fs.unlinkSync(blobPath);
-    } catch {
-      // ignore ENOENT
+function releaseItemResourcesSync(room, item) {
+  if (!item || item._released) return;
+  item._released = true;
+  if (item.type === 'file') {
+    if (item.blobId) {
+      const blobPath = path.join(STORAGE_DIR, `${item.blobId}.blob`);
+      try {
+        fs.unlinkSync(blobPath);
+      } catch {
+        // ignore ENOENT
+      }
     }
     storageUsedBytes = Math.max(0, storageUsedBytes - item.sizeBytes);
+    if (room) {
+      room.fileBytes = Math.max(0, room.fileBytes - item.sizeBytes);
+    }
+  } else if (item.type === 'text') {
+    const mem = item.memBytes || 0;
+    const plain = item.sizeBytes || 0;
+    textMemoryUsedBytes = Math.max(0, textMemoryUsedBytes - mem);
+    if (room) {
+      room.textBytes = Math.max(0, room.textBytes - plain);
+    }
   }
 }
 
 function addItemToRoom(room, item) {
+  if (item.type === 'file') {
+    storageUsedBytes += item.sizeBytes;
+    room.fileBytes += item.sizeBytes;
+  } else if (item.type === 'text') {
+    textMemoryUsedBytes += item.memBytes || 0;
+    room.textBytes += item.sizeBytes || 0;
+  }
   room.items.unshift(item);
   while (room.items.length > MAX_ITEMS_PER_ROOM) {
     const evicted = room.items.pop();
     if (evicted) {
-      unlinkItemBlobSync(evicted);
+      releaseItemResourcesSync(room, evicted);
       broadcastRoom(room, { type: 'item_deleted', itemId: evicted.id });
     }
   }
@@ -296,7 +330,7 @@ function destroyRoom(roomId, reason = 'manual') {
   room.uploads.clear();
 
   for (const item of room.items) {
-    unlinkItemBlobSync(item);
+    releaseItemResourcesSync(room, item);
   }
   room.items.length = 0;
 
@@ -317,11 +351,100 @@ function scheduleRoomTimer(room) {
   room.timer.unref();
 }
 
-function createRoom({ roomId, mode, ttlSeconds }) {
+function isDisposableEmptyRoom(room) {
+  return (
+    Boolean(room) &&
+    !room.destroying &&
+    room.sockets.size === 0 &&
+    room.items.length === 0 &&
+    room.uploads.size === 0
+  );
+}
+
+function ensureRoomCapacityForIp(creatorIp) {
+  const now = Date.now();
+  const ipKey = creatorIp || 'unknown';
+
+  // 1. Purge any already-expired rooms first
+  for (const [rid, r] of Array.from(rooms.entries())) {
+    if (!r.destroying && now >= r.expiresAt) {
+      destroyRoom(rid, 'ttl_expired');
+    }
+  }
+
+  // 2. Enforce per-IP active room limit (recycle only this IP's own unoccupied empty rooms)
+  const countIpRooms = () => {
+    let n = 0;
+    for (const r of rooms.values()) {
+      if (!r.destroying && r.creatorIp === ipKey) n++;
+    }
+    return n;
+  };
+
+  while (countIpRooms() >= MAX_ROOMS_PER_IP) {
+    let candidate = null;
+    for (const r of rooms.values()) {
+      if (r.creatorIp === ipKey && isDisposableEmptyRoom(r) && now - r.createdAt >= 3000) {
+        candidate = r;
+        break;
+      }
+    }
+    if (!candidate) {
+      for (const r of rooms.values()) {
+        if (r.creatorIp === ipKey && isDisposableEmptyRoom(r)) {
+          candidate = r;
+          break;
+        }
+      }
+    }
+    if (!candidate) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'IP_ROOMS_LIMIT',
+        message: 'Too many active rooms for this IP'
+      };
+    }
+    destroyRoom(candidate.roomId, 'evicted_empty');
+  }
+
+  // 3. Enforce global active room limit (recycle only unoccupied empty rooms; never evict rooms with content/peers)
+  while (rooms.size >= MAX_ROOMS) {
+    let candidate = null;
+    for (const r of rooms.values()) {
+      if (isDisposableEmptyRoom(r) && now - r.createdAt >= 3000) {
+        candidate = r;
+        break;
+      }
+    }
+    if (!candidate) {
+      for (const r of rooms.values()) {
+        if (isDisposableEmptyRoom(r)) {
+          candidate = r;
+          break;
+        }
+      }
+    }
+    if (!candidate) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'ROOMS_FULL',
+        message: 'Maximum active rooms reached'
+      };
+    }
+    destroyRoom(candidate.roomId, 'evicted_empty');
+  }
+
+  return { ok: true };
+}
+
+function createRoom({ roomId, mode, ttlSeconds, creatorIp }) {
   const now = Date.now();
   const room = {
     roomId,
     mode,
+    creatorIp: creatorIp || 'unknown',
     label: '#' + roomId.slice(0, 6),
     locked: false,
     ttlSeconds,
@@ -329,6 +452,9 @@ function createRoom({ roomId, mode, ttlSeconds }) {
     expiresAt: now + ttlSeconds * 1000,
     timer: null,
     destroying: false,
+    textBytes: 0,
+    fileBytes: 0,
+    pendingFileBytes: 0,
     items: [],
     sockets: new Set(),
     uploads: new Map()
@@ -909,8 +1035,15 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           e2ee: 'argon2id+cpace-r255+aes-256-gcm',
           rooms: rooms.size,
+          maxRooms: MAX_ROOMS,
+          maxRoomsPerIp: MAX_ROOMS_PER_IP,
           storageUsedBytes,
           storageMaxBytes: MAX_TOTAL_STORAGE_BYTES,
+          textMemoryUsedBytes,
+          textMemoryMaxBytes: MAX_TOTAL_TEXT_BYTES,
+          maxFileBytes: MAX_PLAIN_FILE_BYTES,
+          maxRoomFileBytes: MAX_ROOM_PLAIN_FILE_BYTES,
+          maxRoomTextBytes: MAX_ROOM_TEXT_BYTES,
           uptimeSec: Math.floor(process.uptime())
         },
         reqMeta
@@ -1126,10 +1259,16 @@ const server = http.createServer(async (req, res) => {
         destroyRoom(roomId, 'ttl_expired');
       }
 
+      const cap = ensureRoomCapacityForIp(ip);
+      if (!cap.ok) {
+        sendError(res, cap.status, cap.code, cap.message, reqMeta);
+        return;
+      }
+
       const priorToken = extractToken(req);
       if (priorToken) invalidateSession(priorToken);
 
-      const room = createRoom({ roomId, mode: 'random', ttlSeconds });
+      const room = createRoom({ roomId, mode: 'random', ttlSeconds, creatorIp: ip });
       const session = createSession(roomId);
 
       res.setHeader('Set-Cookie', buildCookieHeader(req, session.token, false));
@@ -1224,7 +1363,12 @@ const server = http.createServer(async (req, res) => {
             return;
           }
         } else {
-          room = createRoom({ roomId, mode: 'passphrase', ttlSeconds });
+          const cap = ensureRoomCapacityForIp(ip);
+          if (!cap.ok) {
+            sendError(res, cap.status, cap.code, cap.message, reqMeta);
+            return;
+          }
+          room = createRoom({ roomId, mode: 'passphrase', ttlSeconds, creatorIp: ip });
           created = true;
         }
 
@@ -1410,7 +1554,52 @@ const server = http.createServer(async (req, res) => {
         }
 
         const decodedLen = Buffer.from(body.ciphertext, 'base64').length;
-        const approxSize = Math.max(0, decodedLen - 28);
+        const approxSize = Math.max(1, decodedLen - 28);
+        if (approxSize > MAX_ROOM_TEXT_BYTES) {
+          sendError(res, 413, 'INVALID_CIPHERTEXT', 'Text exceeds per-room text quota', reqMeta);
+          return;
+        }
+        const memBytes = Buffer.byteLength(body.ciphertext, 'utf8') + Buffer.byteLength(body.iv, 'utf8');
+
+        // Compute how many oldest text items in this room must be evicted to fit MAX_ROOM_TEXT_BYTES / MAX_ITEMS_PER_ROOM
+        let projectedRoomText = room.textBytes;
+        let reclaimableMem = 0;
+        const toEvictIndices = [];
+        for (let i = room.items.length - 1; i >= 0 && projectedRoomText + approxSize > MAX_ROOM_TEXT_BYTES; i--) {
+          const cand = room.items[i];
+          if (cand.type === 'text') {
+            projectedRoomText = Math.max(0, projectedRoomText - (cand.sizeBytes || 0));
+            reclaimableMem += cand.memBytes || 0;
+            toEvictIndices.push(i);
+          }
+        }
+        if (
+          room.items.length - toEvictIndices.length >= MAX_ITEMS_PER_ROOM &&
+          room.items.length > 0
+        ) {
+          for (let i = room.items.length - 1; i >= 0; i--) {
+            if (!toEvictIndices.includes(i)) {
+              const tailCand = room.items[i];
+              if (tailCand.type === 'text') {
+                reclaimableMem += tailCand.memBytes || 0;
+              }
+              break;
+            }
+          }
+        }
+
+        if (textMemoryUsedBytes - reclaimableMem + memBytes > MAX_TOTAL_TEXT_BYTES) {
+          sendError(res, 507, 'TEXT_POOL_FULL', 'Global encrypted text memory pool is full', reqMeta);
+          return;
+        }
+
+        for (const idx of toEvictIndices) {
+          const [evicted] = room.items.splice(idx, 1);
+          if (evicted) {
+            releaseItemResourcesSync(room, evicted);
+            broadcastRoom(room, { type: 'item_deleted', itemId: evicted.id });
+          }
+        }
 
         const item = {
           id: crypto.randomUUID(),
@@ -1418,6 +1607,7 @@ const server = http.createServer(async (req, res) => {
           iv: body.iv,
           ciphertext: body.ciphertext,
           sizeBytes: approxSize,
+          memBytes,
           createdAt: Date.now()
         };
         addItemToRoom(room, item);
@@ -1478,6 +1668,11 @@ const server = http.createServer(async (req, res) => {
           expectedSha256 = body.sha256.toLowerCase();
         }
 
+        if (room.fileBytes + room.pendingFileBytes + totalBytes > MAX_ROOM_FILE_BYTES) {
+          sendError(res, 413, 'ROOM_STORAGE_FULL', 'Room file storage quota exceeded', reqMeta);
+          return;
+        }
+
         if (storageUsedBytes + pendingReservedBytes + totalBytes > MAX_TOTAL_STORAGE_BYTES) {
           sendError(res, 507, 'STORAGE_POOL_FULL', 'Insufficient temporary storage space', reqMeta);
           return;
@@ -1487,6 +1682,7 @@ const server = http.createServer(async (req, res) => {
         const partPath = path.join(STORAGE_DIR, `${uploadId}.part`);
 
         pendingReservedBytes += totalBytes;
+        room.pendingFileBytes += totalBytes;
 
         try {
           const fh = await fsPromises.open(partPath, 'w');
@@ -1497,12 +1693,14 @@ const server = http.createServer(async (req, res) => {
           }
         } catch (err) {
           pendingReservedBytes = Math.max(0, pendingReservedBytes - totalBytes);
+          room.pendingFileBytes = Math.max(0, room.pendingFileBytes - totalBytes);
           unlinkSafe(partPath);
           throw err;
         }
 
         if (room.destroying || !rooms.has(roomId)) {
           pendingReservedBytes = Math.max(0, pendingReservedBytes - totalBytes);
+          room.pendingFileBytes = Math.max(0, room.pendingFileBytes - totalBytes);
           unlinkSafe(partPath);
           sendError(res, 404, 'ROOM_NOT_FOUND', 'Room no longer exists', reqMeta);
           return;
@@ -1519,6 +1717,7 @@ const server = http.createServer(async (req, res) => {
           totalChunks,
           expectedSha256,
           state: 'active',
+          _reserved: true,
           receivedChunks: new Set(),
           receivedBytes: 0,
           activeStreams: new Set(),
@@ -1654,6 +1853,11 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (upload.state !== 'completing' || room.destroying || !rooms.has(roomId)) {
+          if (upload._reserved) {
+            upload._reserved = false;
+            pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
+            room.pendingFileBytes = Math.max(0, room.pendingFileBytes - upload.totalBytes);
+          }
           unlinkSafe(upload.partPath);
           sendError(res, 409, 'UPLOAD_ABORTED', 'Upload was aborted', reqMeta);
           return;
@@ -1684,6 +1888,11 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (upload.state !== 'completing' || room.destroying || !rooms.has(roomId)) {
+          if (upload._reserved) {
+            upload._reserved = false;
+            pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
+            room.pendingFileBytes = Math.max(0, room.pendingFileBytes - upload.totalBytes);
+          }
           unlinkSafe(blobPath);
           unlinkSafe(upload.partPath);
           sendError(res, 409, 'UPLOAD_ABORTED', 'Upload was aborted', reqMeta);
@@ -1691,8 +1900,11 @@ const server = http.createServer(async (req, res) => {
         }
 
         upload.state = 'done';
-        pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
-        storageUsedBytes += upload.totalBytes;
+        if (upload._reserved) {
+          upload._reserved = false;
+          pendingReservedBytes = Math.max(0, pendingReservedBytes - upload.totalBytes);
+          room.pendingFileBytes = Math.max(0, room.pendingFileBytes - upload.totalBytes);
+        }
         room.uploads.delete(uploadId);
 
         const item = {
@@ -1794,7 +2006,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         const [removed] = room.items.splice(idx, 1);
-        unlinkItemBlobSync(removed);
+        releaseItemResourcesSync(room, removed);
         broadcastRoom(room, { type: 'item_deleted', itemId });
         sendJson(res, 200, { deleted: true, itemId }, reqMeta);
         return;
@@ -2007,8 +2219,13 @@ server.listen(PORT, HOST, () => {
     port: PORT,
     e2ee: true,
     startupOrphansRemoved,
-    maxFileBytes: MAX_FILE_BYTES,
-    maxPoolBytes: MAX_TOTAL_STORAGE_BYTES
+    maxRooms: MAX_ROOMS,
+    maxRoomsPerIp: MAX_ROOMS_PER_IP,
+    maxFileBytes: MAX_PLAIN_FILE_BYTES,
+    maxRoomFileBytes: MAX_ROOM_PLAIN_FILE_BYTES,
+    maxPoolBytes: MAX_TOTAL_STORAGE_BYTES,
+    maxRoomTextBytes: MAX_ROOM_TEXT_BYTES,
+    maxTextPoolBytes: MAX_TOTAL_TEXT_BYTES
   });
 });
 

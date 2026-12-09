@@ -4,8 +4,9 @@
   var UPLOAD_CONCURRENCY = 8;
   var DOWNLOAD_CONCURRENCY = 6;
   var CHUNK_RETRY_MAX = 2;
-  var MAX_FILE_BYTES = 500 * 1024 * 1024;
-  var MAX_TEXT_BYTES = 512 * 1024;
+  var STREAM_SAVE_THRESHOLD_BYTES = 256 * 1024 * 1024;
+  var MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+  var MAX_TEXT_BYTES = 1024 * 1024;
   var MAX_PREVIEW_BYTES = 30 * 1024 * 1024;
   var MAX_ITEMS_PER_ROOM = 200;
   var SESSION_SEED_PREFIX = 'nosleep_e2ee_seed_';
@@ -147,10 +148,11 @@
   function errorLabel(err) {
     if (!err) return '失败';
     if (err.status === 423 || err.code === 'ROOM_LOCKED') return '已锁';
+    if (err.code === 'ROOMS_FULL' || err.code === 'IP_ROOMS_LIMIT') return '房间已满';
+    if (err.code === 'ROOM_STORAGE_FULL' || err.code === 'TEXT_POOL_FULL' || err.status === 507) return '空间已满';
     if (err.status === 404) return '无效';
     if (err.status === 429) return '请稍后';
     if (err.status === 413) return '超出限制';
-    if (err.status === 507) return '空间已满';
     if (err.status === 401) return '已过期';
     if (err.code === 'CHECKSUM_MISMATCH' || err.code === 'DECRYPT_FAILED') return '校验失败';
     if (err.status === 400) return '输入无效';
@@ -176,7 +178,8 @@
     var n = Number(bytes) || 0;
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   }
 
   function formatTime(ts) {
@@ -309,6 +312,44 @@
     });
   }
 
+  async function fetchAndDecryptSingleChunk(fileUrl, roomId, fmeta, idx, totalChunks, encChunkSize, totalEncBytes) {
+    var start = idx * encChunkSize;
+    var end = (idx < totalChunks - 1 ? start + encChunkSize : totalEncBytes) - 1;
+    var attempt = 0;
+    while (true) {
+      try {
+        var rRes = await fetch(fileUrl, {
+          credentials: 'same-origin',
+          headers: { Range: 'bytes=' + start + '-' + end }
+        });
+        if (!rRes.ok) {
+          var err = new Error('HTTP ' + rRes.status);
+          err.status = rRes.status;
+          err.retryable = rRes.status >= 500 || rRes.status === 408 || rRes.status === 429;
+          throw err;
+        }
+        var encBuf = await rRes.arrayBuffer();
+        return await C().decryptFileChunk(
+          fmeta.fileKey,
+          fmeta.noncePrefix,
+          roomId,
+          idx,
+          totalChunks,
+          new Uint8Array(encBuf)
+        );
+      } catch (err) {
+        if (err && (err.retryable || err.name === 'TypeError') && attempt < CHUNK_RETRY_MAX) {
+          attempt += 1;
+          await new Promise(function (r) {
+            setTimeout(r, 300 * Math.pow(2, attempt - 1));
+          });
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
   async function fetchAndDecryptBlob(decItem, onProgressPct) {
     var existing = state.blobObjects.get(decItem.id);
     if (existing) return existing;
@@ -340,7 +381,7 @@
       for (var i = 0; i < totalChunks; i += 1) {
         var s = i * encChunkSize;
         var e = i < totalChunks - 1 ? s + encChunkSize : totalEncBytes;
-        parts[i] = await C().decryptFileChunk(
+        var decSlice = await C().decryptFileChunk(
           fmeta.fileKey,
           fmeta.noncePrefix,
           roomId,
@@ -348,17 +389,19 @@
           totalChunks,
           fullBuf.subarray(s, e)
         );
+        parts[i] = new Blob([decSlice]);
         if (onProgressPct) onProgressPct(Math.round(((i + 1) / totalChunks) * 100));
       }
-      var smallBlob = new Blob(parts, { type: decItem.mimeType || 'application/octet-stream' });
-      return smallBlob;
+      fullBuf = null;
+      return new Blob(parts, { type: decItem.mimeType || 'application/octet-stream' });
     }
 
-    // Parallel HTTP Range fetch + streaming AES-GCM decryption for multi-chunk files
+    // Parallel HTTP Range fetch + chunk-level Blob release so 2 GB files do not accumulate in JS ArrayBuffer heap
     var plainParts = new Array(totalChunks);
     var nextIdx = 0;
     var doneChunks = 0;
-    var workerCount = Math.min(DOWNLOAD_CONCURRENCY, totalChunks);
+    var maxPool = fmeta.origSize >= STREAM_SAVE_THRESHOLD_BYTES ? 4 : DOWNLOAD_CONCURRENCY;
+    var workerCount = Math.min(maxPool, totalChunks);
     var workers = [];
 
     for (var w = 0; w < workerCount; w += 1) {
@@ -369,26 +412,17 @@
             if (idx >= totalChunks) break;
             nextIdx += 1;
 
-            var start = idx * encChunkSize;
-            var end = (idx < totalChunks - 1 ? start + encChunkSize : totalEncBytes) - 1;
-            var rRes = await fetch(fileUrl, {
-              credentials: 'same-origin',
-              headers: { Range: 'bytes=' + start + '-' + end }
-            });
-            if (!rRes.ok) {
-              var err = new Error('HTTP ' + rRes.status);
-              err.status = rRes.status;
-              throw err;
-            }
-            var encChunk = new Uint8Array(await rRes.arrayBuffer());
-            plainParts[idx] = await C().decryptFileChunk(
-              fmeta.fileKey,
-              fmeta.noncePrefix,
+            var decChunk = await fetchAndDecryptSingleChunk(
+              fileUrl,
               roomId,
+              fmeta,
               idx,
               totalChunks,
-              encChunk
+              encChunkSize,
+              totalEncBytes
             );
+            plainParts[idx] = new Blob([decChunk]);
+            decChunk = null;
             doneChunks += 1;
             if (onProgressPct) {
               onProgressPct(Math.round((doneChunks / totalChunks) * 100));
@@ -402,12 +436,91 @@
     return new Blob(plainParts, { type: decItem.mimeType || 'application/octet-stream' });
   }
 
+  async function streamDecryptToWritable(decItem, writable, onProgressPct) {
+    var roomId = state.room && state.room.roomId;
+    if (!roomId) throw new Error('Not in room');
+
+    var fmeta = decItem.fmeta;
+    var fileUrl = '/api/rooms/' + encodeURIComponent(roomId) + '/files/' + encodeURIComponent(decItem.id);
+    var totalChunks = fmeta.totalChunks;
+    var encChunkSize = fmeta.encChunkSize;
+    var totalEncBytes = fmeta.origSize + totalChunks * 16;
+    var windowSize = Math.min(4, totalChunks);
+    var inFlight = new Map();
+    var nextFetch = 0;
+
+    function fillWindow() {
+      while (nextFetch < totalChunks && inFlight.size < windowSize) {
+        var idx = nextFetch;
+        nextFetch += 1;
+        inFlight.set(
+          idx,
+          fetchAndDecryptSingleChunk(fileUrl, roomId, fmeta, idx, totalChunks, encChunkSize, totalEncBytes)
+        );
+      }
+    }
+
+    try {
+      fillWindow();
+      for (var writeIdx = 0; writeIdx < totalChunks; writeIdx += 1) {
+        fillWindow();
+        var p = inFlight.get(writeIdx);
+        inFlight.delete(writeIdx);
+        var decBytes = await p;
+        fillWindow();
+        await writable.write(decBytes);
+        decBytes = null;
+        if (onProgressPct) {
+          onProgressPct(Math.round(((writeIdx + 1) / totalChunks) * 100));
+        }
+      }
+      await writable.close();
+    } catch (err) {
+      inFlight.forEach(function (pendingPromise) {
+        pendingPromise.catch(function () {});
+      });
+      inFlight.clear();
+      try {
+        await writable.abort();
+      } catch (_) {}
+      throw err;
+    }
+  }
+
   async function downloadDecryptedItem(decItem, btn) {
     if (btn.disabled) return;
     var origLabel = btn.textContent;
+    var useDirectStream =
+      !state.blobObjects.has(decItem.id) &&
+      decItem.sizeBytes >= STREAM_SAVE_THRESHOLD_BYTES &&
+      typeof window.showSaveFilePicker === 'function';
+
+    var fileHandle = null;
+    if (useDirectStream) {
+      try {
+        fileHandle = await window.showSaveFilePicker({
+          suggestedName: decItem.filename || 'file'
+        });
+      } catch (pickerErr) {
+        if (pickerErr && pickerErr.name === 'AbortError') {
+          return;
+        }
+        fileHandle = null;
+      }
+    }
+
     btn.disabled = true;
     btn.textContent = '0%';
     try {
+      if (fileHandle) {
+        var writable = await fileHandle.createWritable();
+        await streamDecryptToWritable(decItem, writable, function (pct) {
+          btn.textContent = pct + '%';
+        });
+        btn.textContent = origLabel;
+        return;
+      }
+
       var blob = await fetchAndDecryptBlob(decItem, function (pct) {
         btn.textContent = pct + '%';
       });
@@ -421,7 +534,7 @@
       a.remove();
       setTimeout(function () {
         URL.revokeObjectURL(url);
-      }, 15000);
+      }, 60000);
       btn.textContent = origLabel;
     } catch (err) {
       btn.textContent = origLabel;
@@ -1100,7 +1213,7 @@
     var text = String(rawText || '');
     if (!text.trim()) return;
     if (new Blob([text]).size > MAX_TEXT_BYTES) {
-      showNotice('超出 512KB', true);
+      showNotice('超出 1MB', true);
       return;
     }
 
@@ -1243,7 +1356,7 @@
   async function uploadSingleFile(file) {
     if (!state.room || !state.roomKey) return;
     if (file.size > MAX_FILE_BYTES) {
-      showNotice('超出 500MB', true);
+      showNotice('超出 2GB', true);
       return;
     }
 

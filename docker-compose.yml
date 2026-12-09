@@ -13,7 +13,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 256m
+    mem_limit: 1g
     pids_limit: 64
     ports:
       - "127.0.0.1:3008:3008"
@@ -21,8 +21,15 @@ services:
       - TZ=Asia/Shanghai
       - PORT=3008
       - STORAGE_DIR=/data/blobs
-      - MAX_FILE_BYTES=524288000
-      - MAX_TOTAL_STORAGE_BYTES=5368709120
+      - MAX_ROOMS=50
+      - MAX_ROOMS_PER_IP=20
+      - JOIN_RATE_LIMIT_MAX=20
+      - MAX_FILE_BYTES=2147483648
+      - MAX_ROOM_FILE_BYTES=4294967296
+      - MAX_TOTAL_STORAGE_BYTES=12884901888
+      - MAX_TEXT_BYTES=1048576
+      - MAX_ROOM_TEXT_BYTES=16777216
+      - MAX_TOTAL_TEXT_BYTES=268435456
       - DEFAULT_TTL_SECONDS=3600
     volumes:
       - ./data:/data

@@ -45,13 +45,13 @@ function getFreePort() {
   });
 }
 
-async function startLocalServer() {
+async function startLocalServer(extraEnv = {}) {
   const port = await getFreePort();
-  const storageDir = path.join(__dirname, `_tmp_e2ee_blobs_${process.pid}_${Date.now()}`);
+  const storageDir = path.join(__dirname, `_tmp_e2ee_blobs_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
   fs.mkdirSync(storageDir, { recursive: true });
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     cwd: PROJECT_ROOT,
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', STORAGE_DIR: storageDir },
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', STORAGE_DIR: storageDir, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let logs = '';
@@ -93,8 +93,8 @@ function parseBaseUrl(argv) {
   return null;
 }
 
-async function reqJson(baseUrl, method, urlPath, token, body) {
-  const headers = { Origin: baseUrl };
+async function reqJson(baseUrl, method, urlPath, token, body, extraHeaders = {}) {
+  const headers = { Origin: baseUrl, ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${baseUrl}${urlPath}`, {
@@ -144,6 +144,13 @@ async function main() {
     const h0 = await reqJson(baseUrl, 'GET', '/api/health');
     assert.equal(h0.status, 200);
     assert.equal(h0.data.e2ee, 'argon2id+cpace-r255+aes-256-gcm');
+    assert.equal(h0.data.maxRooms, 50);
+    assert.equal(h0.data.maxRoomsPerIp, 20);
+    assert.equal(h0.data.maxFileBytes, 2147483648);
+    assert.equal(h0.data.maxRoomFileBytes, 4294967296);
+    assert.equal(h0.data.storageMaxBytes, 12884901888);
+    assert.equal(h0.data.maxRoomTextBytes, 16777216);
+    assert.equal(h0.data.textMemoryMaxBytes, 268435456);
 
     const rawPassAttempt = await reqJson(baseUrl, 'POST', '/api/rooms/join', null, {
       mode: 'passphrase',
@@ -212,6 +219,14 @@ async function main() {
     await assert.rejects(() =>
       C.decryptTextItem(wrongKeys.roomKey, roomId1, wsBReceivedItem.iv, wsBReceivedItem.ciphertext)
     );
+
+    // Verify upgraded >512 KB (900 KB) large encrypted text round-trip (1 MiB limit)
+    const bigText = 'L'.repeat(900 * 1024);
+    const encBig = await C.encryptTextItem(keysA.roomKey, roomId1, bigText);
+    const bigTextRes = await reqJson(baseUrl, 'POST', `/api/rooms/${roomId1}/items/text`, tokA, encBig);
+    assert.equal(bigTextRes.status, 201, '900 KB encrypted text must succeed under 1 MiB limit');
+    const decBig = await C.decryptTextItem(keysB.roomKey, roomId1, bigTextRes.data.item.iv, bigTextRes.data.item.ciphertext);
+    assert.equal(decBig.length, bigText.length);
 
     wsA.close();
     wsB.close();
@@ -435,6 +450,111 @@ async function main() {
       assert.equal(filesLeft.length, 0, `Expected 0 files on disk, found: ${filesLeft.join(', ')}`);
       const logText = localSrv.getLogs();
       assert.ok(!logText.includes('99887766') && !logText.includes('绝密实验数据') && !logText.includes(passPhrase));
+
+      const hEnd = await reqJson(baseUrl, 'GET', '/api/health');
+      assert.equal(hEnd.data.rooms, 0);
+      assert.equal(hEnd.data.storageUsedBytes, 0);
+      assert.equal(hEnd.data.textMemoryUsedBytes, 0);
+
+      // [6] Hard Anti-DoS Room, Per-IP, Per-Room Text/File, and Global Text Pool Quota Regression
+      console.log('[6] Verifying per-IP room cap, global room cap, per-room file/text caps, and global text memory cap...');
+      const quotaSrv = await startLocalServer({
+        MAX_ROOMS: '3',
+        MAX_ROOMS_PER_IP: '2',
+        JOIN_RATE_LIMIT_MAX: '50',
+        MAX_ROOM_TEXT_BYTES: '4096',
+        MAX_TOTAL_TEXT_BYTES: '11000',
+        MAX_ROOM_FILE_BYTES: '16384'
+      });
+      try {
+        const qb = quotaSrv.baseUrl;
+        const ip1 = { 'cf-connecting-ip': '203.0.113.11' };
+        const ip2 = { 'cf-connecting-ip': '203.0.113.22' };
+        const ip3 = { 'cf-connecting-ip': '203.0.113.33' };
+
+        const mkRoom = async (ipHdr) => {
+          const s = C.generateRandomSeed();
+          const k = await C.deriveKeysFromSeed(s);
+          const r = await reqJson(qb, 'POST', '/api/rooms/random', null, { authToken: k.authToken }, ipHdr);
+          return { s, k, r };
+        };
+
+        // Empty rooms from same IP auto-recycle cleanly past MAX_ROOMS_PER_IP=2
+        const e1 = await mkRoom(ip1);
+        const e2 = await mkRoom(ip1);
+        const e3 = await mkRoom(ip1);
+        assert.equal(e1.r.status, 201);
+        assert.equal(e2.r.status, 201);
+        assert.equal(e3.r.status, 201, 'Empty unoccupied room of same IP must auto-recycle');
+
+        // Put content in 2 rooms of IP1 -> 3rd room from IP1 must fail with 429 IP_ROOMS_LIMIT
+        const p2 = await C.encryptTextItem(e2.k.roomKey, e2.r.data.roomId, 'keep-room-2');
+        assert.equal((await reqJson(qb, 'POST', `/api/rooms/${e2.r.data.roomId}/items/text`, e2.r.data.sessionToken, p2)).status, 201);
+        const p3 = await C.encryptTextItem(e3.k.roomKey, e3.r.data.roomId, 'keep-room-3');
+        assert.equal((await reqJson(qb, 'POST', `/api/rooms/${e3.r.data.roomId}/items/text`, e3.r.data.sessionToken, p3)).status, 201);
+
+        const blockedIp1 = await mkRoom(ip1);
+        assert.equal(blockedIp1.r.status, 429);
+        assert.equal(blockedIp1.r.data.code, 'IP_ROOMS_LIMIT');
+
+        // IP2 can still claim the 3rd global room slot!
+        const g3 = await mkRoom(ip2);
+        assert.equal(g3.r.status, 201);
+
+        // Test per-room text rolling eviction (MAX_ROOM_TEXT_BYTES=4096) in g3
+        const tChunk = 'T'.repeat(1800);
+        for (let n = 0; n < 3; n++) {
+          const encT = await C.encryptTextItem(g3.k.roomKey, g3.r.data.roomId, `${n}:${tChunk}`);
+          const tr = await reqJson(qb, 'POST', `/api/rooms/${g3.r.data.roomId}/items/text`, g3.r.data.sessionToken, encT);
+          assert.equal(tr.status, 201);
+        }
+        const g3Sess = await reqJson(qb, 'GET', '/api/session', g3.r.data.sessionToken);
+        assert.equal(g3Sess.data.items.length, 2, 'Oldest text item must auto-evict when exceeding MAX_ROOM_TEXT_BYTES');
+
+        // Global MAX_ROOMS=3 now all contain items -> IP3 must receive 503 ROOMS_FULL without evicting active rooms!
+        const blockedGlobal = await mkRoom(ip3);
+        assert.equal(blockedGlobal.r.status, 503);
+        assert.equal(blockedGlobal.r.data.code, 'ROOMS_FULL');
+
+        // Global MAX_TOTAL_TEXT_BYTES=9000 cap -> filling e2 past remaining global pool returns 507 TEXT_POOL_FULL
+        const bigRoomText = await C.encryptTextItem(e2.k.roomKey, e2.r.data.roomId, 'X'.repeat(3500));
+        const rBig1 = await reqJson(qb, 'POST', `/api/rooms/${e2.r.data.roomId}/items/text`, e2.r.data.sessionToken, bigRoomText);
+        assert.equal(rBig1.status, 201);
+        const bigRoomText2 = await C.encryptTextItem(e3.k.roomKey, e3.r.data.roomId, 'Y'.repeat(3500));
+        const rBig2 = await reqJson(qb, 'POST', `/api/rooms/${e3.r.data.roomId}/items/text`, e3.r.data.sessionToken, bigRoomText2);
+        assert.equal(rBig2.status, 507);
+        assert.equal(rBig2.data.code, 'TEXT_POOL_FULL');
+
+        // Per-room MAX_ROOM_FILE_BYTES (16384 + GCM overhead) cap -> oversized room file returns 413 ROOM_STORAGE_FULL
+        const overPrep = await C.prepareFileEncryption(
+          g3.k.roomKey,
+          g3.r.data.roomId,
+          'over.bin',
+          'application/octet-stream',
+          400000,
+          262144
+        );
+        const overInit = await reqJson(qb, 'POST', `/api/rooms/${g3.r.data.roomId}/upload/init`, g3.r.data.sessionToken, {
+          metaIv: overPrep.metaIv,
+          encMeta: overPrep.encMeta,
+          totalBytes: overPrep.encTotalBytes,
+          chunkSize: overPrep.encChunkSize,
+          totalChunks: overPrep.totalChunks
+        });
+        assert.equal(overInit.status, 413);
+        assert.equal(overInit.data.code, 'ROOM_STORAGE_FULL');
+
+        // Cleanup all 3 rooms & assert exact 0 accounting
+        await reqJson(qb, 'DELETE', `/api/rooms/${e2.r.data.roomId}`, e2.r.data.sessionToken);
+        await reqJson(qb, 'DELETE', `/api/rooms/${e3.r.data.roomId}`, e3.r.data.sessionToken);
+        await reqJson(qb, 'DELETE', `/api/rooms/${g3.r.data.roomId}`, g3.r.data.sessionToken);
+        const qHealth = await reqJson(qb, 'GET', '/api/health');
+        assert.equal(qHealth.data.rooms, 0);
+        assert.equal(qHealth.data.storageUsedBytes, 0);
+        assert.equal(qHealth.data.textMemoryUsedBytes, 0);
+      } finally {
+        await quotaSrv.stop();
+      }
     }
 
     console.log('ALL ZERO-KNOWLEDGE E2EE VERIFICATION CHECKS PASSED!');

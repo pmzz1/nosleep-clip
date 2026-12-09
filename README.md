@@ -34,10 +34,16 @@ The service listens on `127.0.0.1:3008` by default (`GET /api/health` returns op
 | `PORT` | `3008` | HTTP & WebSocket listening port |
 | `HOST` | `0.0.0.0` | Bind address inside container |
 | `STORAGE_DIR` | `/data/blobs` | Temporary encrypted file blob directory (wiped clean on startup and room destruction) |
-| `MAX_FILE_BYTES` | `524288000` | Nominal maximum single-file plaintext size (`500 MB`) |
-| `MAX_TOTAL_STORAGE_BYTES` | `5368709120` | Hard global temporary disk pool cap (`5 GB`, returns `507` when full) |
+| `MAX_ROOMS` | `50` | Global maximum active rooms (unoccupied empty rooms auto-recycle; occupied rooms never evicted) |
+| `MAX_ROOMS_PER_IP` | `20` | Maximum active rooms created by a single client IP |
+| `JOIN_RATE_LIMIT_MAX` | `20` | Max room create / join / PAKE attempts per IP per minute |
+| `MAX_FILE_BYTES` | `2147483648` | Nominal maximum single-file plaintext size (`2 GiB`) |
+| `MAX_ROOM_FILE_BYTES` | `4294967296` | Maximum cumulative encrypted file storage per room (`4 GiB`) |
+| `MAX_TOTAL_STORAGE_BYTES` | `12884901888` | Hard global temporary disk pool cap (`12 GiB`, returns `507` when full) |
+| `MAX_TEXT_BYTES` | `1048576` | Maximum single text item plaintext size (`1 MiB`) |
+| `MAX_ROOM_TEXT_BYTES` | `16777216` | Maximum cumulative text quota per room (`16 MiB`, auto-evicts oldest text items in room) |
+| `MAX_TOTAL_TEXT_BYTES` | `268435456` | Hard global encrypted text RAM pool cap (`256 MiB`, prevents container OOM) |
 | `DEFAULT_TTL_SECONDS` | `3600` | Default room auto-destruction TTL (`1 hour`, switchable `15m / 1h / 6h / 24h` in UI) |
-| `JOIN_RATE_LIMIT_MAX` | `60` | Max room join / PAKE attempts per IP per minute |
 
 ---
 
