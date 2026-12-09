@@ -3,8 +3,8 @@
 
   var UPLOAD_CONCURRENCY = 8;
   var DOWNLOAD_CONCURRENCY = 6;
-  var CHUNK_RETRY_MAX = 2;
-  var STREAM_SAVE_THRESHOLD_BYTES = 256 * 1024 * 1024;
+  var CHUNK_RETRY_DELAYS = [500, 1500, 3000, 5000];
+  var LARGE_FILE_THRESHOLD_BYTES = 256 * 1024 * 1024;
   var MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
   var MAX_TEXT_BYTES = 1024 * 1024;
   var MAX_PREVIEW_BYTES = 30 * 1024 * 1024;
@@ -85,6 +85,9 @@
     uploadQueue: [],
     uploading: false,
     uploadAbort: null,
+    activeSwDownloads: new Map(),
+    swDownloadFrames: new Map(),
+    swKeepaliveTimer: null,
     busyEntry: false
   };
 
@@ -338,10 +341,11 @@
           new Uint8Array(encBuf)
         );
       } catch (err) {
-        if (err && (err.retryable || err.name === 'TypeError') && attempt < CHUNK_RETRY_MAX) {
+        if (err && (err.retryable || err.name === 'TypeError') && attempt < CHUNK_RETRY_DELAYS.length) {
+          var waitMs = CHUNK_RETRY_DELAYS[attempt];
           attempt += 1;
           await new Promise(function (r) {
-            setTimeout(r, 300 * Math.pow(2, attempt - 1));
+            setTimeout(r, waitMs);
           });
           continue;
         }
@@ -400,7 +404,7 @@
     var plainParts = new Array(totalChunks);
     var nextIdx = 0;
     var doneChunks = 0;
-    var maxPool = fmeta.origSize >= STREAM_SAVE_THRESHOLD_BYTES ? 4 : DOWNLOAD_CONCURRENCY;
+    var maxPool = fmeta.origSize >= LARGE_FILE_THRESHOLD_BYTES ? 4 : DOWNLOAD_CONCURRENCY;
     var workerCount = Math.min(maxPool, totalChunks);
     var workers = [];
 
@@ -436,102 +440,227 @@
     return new Blob(plainParts, { type: decItem.mimeType || 'application/octet-stream' });
   }
 
-  async function streamDecryptToWritable(decItem, writable, onProgressPct) {
-    var roomId = state.room && state.room.roomId;
-    if (!roomId) throw new Error('Not in room');
+  function setItemDownloadButtonText(itemId, text) {
+    var card = state.itemElements.get(itemId);
+    if (!card) return;
+    var btn = card.querySelector('button[data-action="download"]');
+    if (btn) {
+      btn.textContent = text;
+    }
+  }
 
-    var fmeta = decItem.fmeta;
-    var fileUrl = '/api/rooms/' + encodeURIComponent(roomId) + '/files/' + encodeURIComponent(decItem.id);
-    var totalChunks = fmeta.totalChunks;
-    var encChunkSize = fmeta.encChunkSize;
-    var totalEncBytes = fmeta.origSize + totalChunks * 16;
-    var windowSize = Math.min(4, totalChunks);
-    var inFlight = new Map();
-    var nextFetch = 0;
+  function stopSwKeepaliveIfIdle() {
+    if (state.activeSwDownloads.size === 0 && state.swKeepaliveTimer) {
+      clearInterval(state.swKeepaliveTimer);
+      state.swKeepaliveTimer = null;
+    }
+  }
 
-    function fillWindow() {
-      while (nextFetch < totalChunks && inFlight.size < windowSize) {
-        var idx = nextFetch;
-        nextFetch += 1;
-        inFlight.set(
-          idx,
-          fetchAndDecryptSingleChunk(fileUrl, roomId, fmeta, idx, totalChunks, encChunkSize, totalEncBytes)
-        );
+  function ensureSwKeepalive() {
+    if (state.swKeepaliveTimer) return;
+    state.swKeepaliveTimer = setInterval(function () {
+      if (state.activeSwDownloads.size === 0) {
+        stopSwKeepaliveIfIdle();
+        return;
+      }
+      fetch('/sw-keepalive', { cache: 'no-store', credentials: 'same-origin' }).catch(function () {});
+      var now = Date.now();
+      state.activeSwDownloads.forEach(function (lastTs, itemId) {
+        if (now - lastTs > 120000) {
+          state.activeSwDownloads.delete(itemId);
+          setItemDownloadButtonText(itemId, '下载');
+        }
+      });
+      stopSwKeepaliveIfIdle();
+    }, 15000);
+  }
+
+  function removeSwDownloadFrame(itemId) {
+    var frame = state.swDownloadFrames.get(itemId);
+    if (frame) {
+      state.swDownloadFrames.delete(itemId);
+      if (frame.parentNode) {
+        frame.parentNode.removeChild(frame);
       }
     }
+  }
 
+  function wipeSwRoom(roomId) {
+    state.activeSwDownloads.clear();
+    state.swDownloadFrames.forEach(function (frame) {
+      if (frame && frame.parentNode) {
+        frame.parentNode.removeChild(frame);
+      }
+    });
+    state.swDownloadFrames.clear();
+    stopSwKeepaliveIfIdle();
+    if (!roomId || !('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return;
     try {
-      fillWindow();
-      for (var writeIdx = 0; writeIdx < totalChunks; writeIdx += 1) {
-        fillWindow();
-        var p = inFlight.get(writeIdx);
-        inFlight.delete(writeIdx);
-        var decBytes = await p;
-        fillWindow();
-        await writable.write(decBytes);
-        decBytes = null;
-        if (onProgressPct) {
-          onProgressPct(Math.round(((writeIdx + 1) / totalChunks) * 100));
+      navigator.serviceWorker.controller.postMessage({ type: 'wipe_room', roomId: roomId });
+    } catch (_) {}
+  }
+
+  function onServiceWorkerMessage(event) {
+    var msg = event.data;
+    if (!msg || msg.type !== 'sw_dl_state' || !msg.itemId) return;
+    if (msg.state === 'progress') {
+      state.activeSwDownloads.set(msg.itemId, Date.now());
+      ensureSwKeepalive();
+      setItemDownloadButtonText(msg.itemId, String(msg.pct || 0) + '%');
+    } else if (msg.state === 'done' || msg.state === 'cancelled' || msg.state === 'error') {
+      state.activeSwDownloads.delete(msg.itemId);
+      setTimeout(function () {
+        removeSwDownloadFrame(msg.itemId);
+      }, 3000);
+      stopSwKeepaliveIfIdle();
+      setItemDownloadButtonText(msg.itemId, '下载');
+      if (msg.state === 'error') {
+        showNotice('下载中断', true);
+      }
+    }
+  }
+
+  function initServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
+    navigator.serviceWorker.register('/sw.js?v=2.2.0', { scope: '/' }).catch(function () {});
+  }
+
+  async function getActiveSwController(timeoutMs) {
+    if (!('serviceWorker' in navigator)) return null;
+    if (navigator.serviceWorker.controller) {
+      return navigator.serviceWorker.controller;
+    }
+    try {
+      await navigator.serviceWorker.register('/sw.js?v=2.2.0', { scope: '/' });
+    } catch (_) {
+      return null;
+    }
+    if (navigator.serviceWorker.controller) {
+      return navigator.serviceWorker.controller;
+    }
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        navigator.serviceWorker.removeEventListener('controllerchange', onCtrl);
+        resolve(navigator.serviceWorker.controller || null);
+      }, timeoutMs || 1500);
+
+      function onCtrl() {
+        if (done) return;
+        if (navigator.serviceWorker.controller) {
+          done = true;
+          clearTimeout(timer);
+          navigator.serviceWorker.removeEventListener('controllerchange', onCtrl);
+          resolve(navigator.serviceWorker.controller);
         }
       }
-      await writable.close();
-    } catch (err) {
-      inFlight.forEach(function (pendingPromise) {
-        pendingPromise.catch(function () {});
-      });
-      inFlight.clear();
+      navigator.serviceWorker.addEventListener('controllerchange', onCtrl);
+    });
+  }
+
+  function postSwWithReply(sw, payload, timeoutMs) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      var channel = new MessageChannel();
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        resolve(null);
+      }, timeoutMs || 2000);
+
+      channel.port1.onmessage = function (ev) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ev.data || null);
+      };
+
       try {
-        await writable.abort();
-      } catch (_) {}
-      throw err;
-    }
+        sw.postMessage(payload, [channel.port2]);
+      } catch (_) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      }
+    });
+  }
+
+  function triggerSwStreamDownload(itemId, href) {
+    removeSwDownloadFrame(itemId);
+    var iframe = document.createElement('iframe');
+    iframe.hidden = true;
+    iframe.style.display = 'none';
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.src = href;
+    document.body.appendChild(iframe);
+    state.swDownloadFrames.set(itemId, iframe);
+  }
+
+  function triggerAnchorDownload(href, filename) {
+    var a = document.createElement('a');
+    a.href = href;
+    a.download = filename || 'file';
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   async function downloadDecryptedItem(decItem, btn) {
     if (btn.disabled) return;
-    var origLabel = btn.textContent;
-    var useDirectStream =
-      !state.blobObjects.has(decItem.id) &&
-      decItem.sizeBytes >= STREAM_SAVE_THRESHOLD_BYTES &&
-      typeof window.showSaveFilePicker === 'function';
+    var origLabel = '下载';
+    var roomId = state.room && state.room.roomId;
+    if (!roomId) return;
 
-    var fileHandle = null;
-    if (useDirectStream) {
-      try {
-        fileHandle = await window.showSaveFilePicker({
-          suggestedName: decItem.filename || 'file'
-        });
-      } catch (pickerErr) {
-        if (pickerErr && pickerErr.name === 'AbortError') {
+    // Fast path if image preview already decrypted & cached in memory
+    if (!state.blobObjects.has(decItem.id) && decItem.fmeta) {
+      var sw = await getActiveSwController(1500);
+      if (sw) {
+        var fmeta = decItem.fmeta;
+        var reg = await postSwWithReply(
+          sw,
+          {
+            type: 'register_download',
+            entry: {
+              roomId: roomId,
+              itemId: decItem.id,
+              filename: decItem.filename || 'file',
+              mimeType: decItem.mimeType || 'application/octet-stream',
+              origSize: fmeta.origSize,
+              plainChunkSize: fmeta.plainChunkSize,
+              encChunkSize: fmeta.encChunkSize,
+              totalChunks: fmeta.totalChunks,
+              totalEncBytes: fmeta.origSize + fmeta.totalChunks * 16,
+              fileKey: fmeta.fileKey,
+              noncePrefix: fmeta.noncePrefix
+            }
+          },
+          2000
+        );
+        if (reg && reg.ok && reg.url) {
+          state.activeSwDownloads.set(decItem.id, Date.now());
+          ensureSwKeepalive();
+          triggerSwStreamDownload(decItem.id, reg.url);
           return;
         }
-        fileHandle = null;
       }
     }
 
+    // Fallback when Service Worker is unavailable (e.g. private browsing restrictions); never uses showSaveFilePicker
     btn.disabled = true;
     btn.textContent = '0%';
     try {
-      if (fileHandle) {
-        var writable = await fileHandle.createWritable();
-        await streamDecryptToWritable(decItem, writable, function (pct) {
-          btn.textContent = pct + '%';
-        });
-        btn.textContent = origLabel;
-        return;
-      }
-
       var blob = await fetchAndDecryptBlob(decItem, function (pct) {
         btn.textContent = pct + '%';
       });
       var url = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = url;
-      a.download = decItem.filename || 'file';
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerAnchorDownload(url, decItem.filename || 'file');
       setTimeout(function () {
         URL.revokeObjectURL(url);
       }, 60000);
@@ -1032,6 +1161,7 @@
     state.countdownTimer = null;
     closeShareModal();
 
+    wipeSwRoom(oldRoomId);
     clearTabSeed(oldRoomId);
     wipeSecrets();
     state.room = null;
@@ -1466,10 +1596,11 @@
                 if (controller.signal.aborted || (err && err.name === 'AbortError')) {
                   throw err;
                 }
-                if (err && err.retryable && attempt < CHUNK_RETRY_MAX) {
+                if (err && err.retryable && attempt < CHUNK_RETRY_DELAYS.length) {
+                  var retryWait = CHUNK_RETRY_DELAYS[attempt];
                   attempt += 1;
                   await new Promise(function (r) {
-                    setTimeout(r, 300 * Math.pow(2, attempt - 1));
+                    setTimeout(r, retryWait);
                   });
                   continue;
                 }
@@ -1820,6 +1951,7 @@
   });
 
   async function boot() {
+    initServiceWorker();
     var hash = String(location.hash || '');
     var keyMatch = /^#k=([A-Za-z0-9_-]{43})$/.exec(hash);
     var flashMatch = /^#f=(\d{4})$/.exec(hash);

@@ -57,7 +57,7 @@ const SWEEPER_INTERVAL_MS = 60_000;
 const WS_HEARTBEAT_MS = 25_000;
 
 const CSP_POLICY =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; frame-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const STATIC_MIMES = new Map([
   ['.html', 'text/html; charset=utf-8'],
