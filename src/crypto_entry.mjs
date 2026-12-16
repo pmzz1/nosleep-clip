@@ -273,11 +273,33 @@ export async function cpaceClientUnwrap(wrapKey, slotId, ivB64, wrappedSeedB64) 
   return seed;
 }
 
-export async function encryptTextItem(roomKey, roomId, plainText) {
+function sanitizeSenderTag(val) {
+  if (typeof val !== 'string') return '';
+  const clean = val.trim().toLowerCase();
+  return /^[0-9a-f]{4}$/.test(clean) ? clean : '';
+}
+
+export function generateDeviceSecret() {
+  const rnd = new Uint8Array(16);
+  getCrypto().getRandomValues(rnd);
+  return bytesToHex(rnd);
+}
+
+export async function deriveRoomDeviceTag(roomId, deviceSecretHex) {
+  const input = enc.encode('nosleep-clip:dev-tag:v2:' + String(roomId || '') + ':' + String(deviceSecretHex || ''));
+  const digest = await getCrypto().subtle.digest('SHA-256', input);
+  return bytesToHex(new Uint8Array(digest).subarray(0, 2));
+}
+
+export async function encryptTextItem(roomKey, roomId, plainText, senderTag) {
   const iv = new Uint8Array(12);
   getCrypto().getRandomValues(iv);
   const aad = enc.encode('nosleep-clip:text:v2:' + roomId);
-  const payload = enc.encode(JSON.stringify({ v: 2, t: String(plainText) }));
+  const cleanTag = sanitizeSenderTag(senderTag);
+  const record = cleanTag
+    ? { v: 2, t: String(plainText), d: cleanTag }
+    : { v: 2, t: String(plainText) };
+  const payload = enc.encode(JSON.stringify(record));
   const ctBuf = await getCrypto().subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     roomKey,
@@ -289,7 +311,7 @@ export async function encryptTextItem(roomKey, roomId, plainText) {
   };
 }
 
-export async function decryptTextItem(roomKey, roomId, ivB64, ciphertextB64) {
+export async function decryptTextRecord(roomKey, roomId, ivB64, ciphertextB64) {
   const iv = base64ToBytes(ivB64);
   const ct = base64ToBytes(ciphertextB64);
   const aad = enc.encode('nosleep-clip:text:v2:' + roomId);
@@ -300,10 +322,18 @@ export async function decryptTextItem(roomKey, roomId, ivB64, ciphertextB64) {
   );
   const parsed = JSON.parse(dec.decode(ptBuf));
   if (!parsed || typeof parsed.t !== 'string') throw new Error('Malformed encrypted text');
-  return parsed.t;
+  return {
+    text: parsed.t,
+    senderTag: sanitizeSenderTag(parsed.d)
+  };
 }
 
-export async function prepareFileEncryption(roomKey, roomId, filename, mimeType, origSize, plainChunkSize) {
+export async function decryptTextItem(roomKey, roomId, ivB64, ciphertextB64) {
+  const rec = await decryptTextRecord(roomKey, roomId, ivB64, ciphertextB64);
+  return rec.text;
+}
+
+export async function prepareFileEncryption(roomKey, roomId, filename, mimeType, origSize, plainChunkSize, senderTag) {
   const c = getCrypto();
   const fileKeyRaw = new Uint8Array(32);
   const noncePrefix = new Uint8Array(8);
@@ -322,6 +352,7 @@ export async function prepareFileEncryption(roomKey, roomId, filename, mimeType,
   const encChunkSize = plainChunkSize + 16;
   const encTotalBytes = origSize + totalChunks * 16;
 
+  const cleanTag = sanitizeSenderTag(senderTag);
   const metaObj = {
     v: 2,
     name: String(filename || 'file'),
@@ -332,6 +363,9 @@ export async function prepareFileEncryption(roomKey, roomId, filename, mimeType,
     fk: bytesToBase64(fileKeyRaw),
     np: bytesToBase64(noncePrefix)
   };
+  if (cleanTag) {
+    metaObj.d = cleanTag;
+  }
   const metaIv = new Uint8Array(12);
   c.getRandomValues(metaIv);
   const metaAad = enc.encode('nosleep-clip:fmeta:v2:' + roomId);
@@ -406,7 +440,8 @@ export async function decryptFileMeta(roomKey, roomId, metaIvB64, encMetaB64) {
     encChunkSize: m.pcs + 16,
     totalChunks: m.tc,
     fileKey,
-    noncePrefix
+    noncePrefix,
+    senderTag: sanitizeSenderTag(m.d)
   };
 }
 
@@ -427,6 +462,8 @@ const NoSleepCrypto = {
   base64UrlToSeed,
   bytesToHex,
   generateRandomSeed,
+  generateDeviceSecret,
+  deriveRoomDeviceTag,
   generateFlashCode4,
   deriveSeedFromPassphrase,
   deriveKeysFromSeed,
@@ -435,6 +472,7 @@ const NoSleepCrypto = {
   cpaceHostRespond,
   cpaceClientUnwrap,
   encryptTextItem,
+  decryptTextRecord,
   decryptTextItem,
   prepareFileEncryption,
   encryptFileChunk,

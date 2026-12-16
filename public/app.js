@@ -10,6 +10,7 @@
   var MAX_PREVIEW_BYTES = 30 * 1024 * 1024;
   var MAX_ITEMS_PER_ROOM = 200;
   var SESSION_SEED_PREFIX = 'nosleep_e2ee_seed_';
+  var DEVICE_SECRET_KEY = 'nosleep_e2ee_dev_secret_v2';
 
   var SAFE_RASTER_MIMES = new Set([
     'image/png',
@@ -61,6 +62,8 @@
   var state = {
     room: null,
     deviceId: null,
+    deviceSecret: '',
+    mySenderTag: '',
     masterSeed: null,
     roomKey: null,
     pakeOffers: new Map(),
@@ -88,6 +91,7 @@
     activeSwDownloads: new Map(),
     swDownloadFrames: new Map(),
     swKeepaliveTimer: null,
+    sendingText: false,
     busyEntry: false
   };
 
@@ -96,6 +100,37 @@
       throw new Error('Crypto module missing');
     }
     return window.NoSleepCrypto;
+  }
+
+  function getOrCreateDeviceSecret() {
+    if (state.deviceSecret && /^[0-9a-f]{32}$/.test(state.deviceSecret)) {
+      return state.deviceSecret;
+    }
+    try {
+      var savedLocal = localStorage.getItem(DEVICE_SECRET_KEY);
+      if (savedLocal && /^[0-9a-f]{32}$/.test(savedLocal)) {
+        state.deviceSecret = savedLocal;
+        return savedLocal;
+      }
+    } catch (_) {}
+    try {
+      var savedSess = sessionStorage.getItem(DEVICE_SECRET_KEY);
+      if (savedSess && /^[0-9a-f]{32}$/.test(savedSess)) {
+        state.deviceSecret = savedSess;
+        return savedSess;
+      }
+    } catch (_) {}
+
+    var generated = C().generateDeviceSecret();
+    state.deviceSecret = generated;
+    try {
+      localStorage.setItem(DEVICE_SECRET_KEY, generated);
+    } catch (_) {
+      try {
+        sessionStorage.setItem(DEVICE_SECRET_KEY, generated);
+      } catch (_) {}
+    }
+    return generated;
   }
 
   function saveTabSeed(roomId, seedBytes) {
@@ -523,7 +558,7 @@
   function initServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
     navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
-    navigator.serviceWorker.register('/sw.js?v=2.2.0', { scope: '/' }).catch(function () {});
+    navigator.serviceWorker.register('/sw.js?v=2.3.0', { scope: '/' }).catch(function () {});
   }
 
   async function getActiveSwController(timeoutMs) {
@@ -532,7 +567,7 @@
       return navigator.serviceWorker.controller;
     }
     try {
-      await navigator.serviceWorker.register('/sw.js?v=2.2.0', { scope: '/' });
+      await navigator.serviceWorker.register('/sw.js?v=2.3.0', { scope: '/' });
     } catch (_) {
       return null;
     }
@@ -716,13 +751,14 @@
     if (!state.roomKey || !state.room) return null;
     var roomId = state.room.roomId;
     if (rawItem.type === 'text') {
-      var plainText = await C().decryptTextItem(state.roomKey, roomId, rawItem.iv, rawItem.ciphertext);
+      var rec = await C().decryptTextRecord(state.roomKey, roomId, rawItem.iv, rawItem.ciphertext);
       return {
         id: rawItem.id,
         type: 'text',
-        text: plainText,
-        isUrl: Boolean(safeHttpUrl(plainText)),
-        sizeBytes: new Blob([plainText]).size,
+        text: rec.text,
+        senderTag: rec.senderTag || '',
+        isUrl: Boolean(safeHttpUrl(rec.text)),
+        sizeBytes: new Blob([rec.text]).size,
         createdAt: rawItem.createdAt
       };
     }
@@ -735,6 +771,7 @@
         filename: fmeta.filename,
         mimeType: fmeta.mimeType,
         sizeBytes: fmeta.origSize,
+        senderTag: fmeta.senderTag || '',
         fmeta: fmeta,
         createdAt: rawItem.createdAt
       };
@@ -756,12 +793,20 @@
     var timeEl = document.createElement('code');
     timeEl.className = 'item-tag';
     timeEl.textContent = formatTime(item.createdAt);
+    meta.appendChild(timeEl);
+
+    if (item.senderTag) {
+      var senderEl = document.createElement('code');
+      var isSelf = Boolean(state.mySenderTag && item.senderTag === state.mySenderTag);
+      var peerIdx = Number.parseInt(item.senderTag, 16) % 5;
+      senderEl.className = 'item-tag item-sender ' + (isSelf ? 'is-self' : ('is-peer-' + peerIdx));
+      senderEl.textContent = '@' + item.senderTag;
+      meta.appendChild(senderEl);
+    }
 
     var sizeEl = document.createElement('span');
     sizeEl.className = 'item-tag';
     sizeEl.textContent = formatBytes(item.sizeBytes);
-
-    meta.appendChild(timeEl);
     meta.appendChild(sizeEl);
 
     var actions = document.createElement('div');
@@ -1121,7 +1166,7 @@
     ws.onerror = function () {};
   }
 
-  function enterRoom(payload, seedBytes, roomKey) {
+  async function enterRoom(payload, seedBytes, roomKey) {
     clearNotice();
     state.intentionalDisconnect = false;
     state.masterSeed = seedBytes;
@@ -1130,6 +1175,9 @@
 
     if (payload.room && payload.room.roomId) {
       saveTabSeed(payload.room.roomId, seedBytes);
+      state.mySenderTag = await C().deriveRoomDeviceTag(payload.room.roomId, getOrCreateDeviceSecret());
+    } else {
+      state.mySenderTag = '';
     }
 
     els.entryView.hidden = true;
@@ -1138,7 +1186,7 @@
     els.flashInput.value = '';
 
     syncRoomMeta(payload.room);
-    renderAllItems(Array.isArray(payload.items) ? payload.items : []);
+    await renderAllItems(Array.isArray(payload.items) ? payload.items : []);
     startCountdownLoop();
     connectWs();
   }
@@ -1146,6 +1194,8 @@
   function exitToEntry(noticeMsg) {
     var oldRoomId = state.room && state.room.roomId;
     state.intentionalDisconnect = true;
+    state.sendingText = false;
+    state.mySenderTag = '';
     if (state.uploadAbort) {
       try {
         state.uploadAbort.abort();
@@ -1335,11 +1385,11 @@
     }
 
     var keys = await C().deriveKeysFromSeed(seedBytes);
-    enterRoom(exRes, seedBytes, keys.roomKey);
+    await enterRoom(exRes, seedBytes, keys.roomKey);
   }
 
-  async function sendText(rawText) {
-    if (!state.room || !state.roomKey) return;
+  async function sendText(rawText, keepFocus) {
+    if (!state.room || !state.roomKey || state.sendingText) return;
     var text = String(rawText || '');
     if (!text.trim()) return;
     if (new Blob([text]).size > MAX_TEXT_BYTES) {
@@ -1347,14 +1397,18 @@
       return;
     }
 
+    state.sendingText = true;
     try {
-      var encPayload = await C().encryptTextItem(state.roomKey, state.room.roomId, text);
+      var encPayload = await C().encryptTextItem(state.roomKey, state.room.roomId, text, state.mySenderTag);
       var data = await api('/api/rooms/' + encodeURIComponent(state.room.roomId) + '/items/text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(encPayload)
       });
       els.textInput.value = '';
+      if (keepFocus) {
+        els.textInput.focus();
+      }
       if (data && data.item) addItem(data.item);
     } catch (err) {
       if (err && err.status === 401) {
@@ -1362,6 +1416,8 @@
       } else {
         showNotice(errorLabel(err), true);
       }
+    } finally {
+      state.sendingText = false;
     }
   }
 
@@ -1507,7 +1563,8 @@
       filename,
       mimeType,
       file.size,
-      plainChunkSize
+      plainChunkSize,
+      state.mySenderTag
     );
     var totalChunks = prep.totalChunks;
 
@@ -1687,7 +1744,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: 'passphrase', authToken: keys.authToken })
       });
-      enterRoom(data, seed, keys.roomKey);
+      await enterRoom(data, seed, keys.roomKey);
     } catch (err) {
       showNotice(errorLabel(err), true);
     } finally {
@@ -1706,7 +1763,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ authToken: keys.authToken })
       });
-      enterRoom(data, seed, keys.roomKey);
+      await enterRoom(data, seed, keys.roomKey);
     } catch (err) {
       showNotice(errorLabel(err), true);
     } finally {
@@ -1819,14 +1876,30 @@
     }
   });
 
+  function isCoarseTouchDevice() {
+    return Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  }
+
   els.sendBtn.addEventListener('click', function () {
-    sendText(els.textInput.value);
+    sendText(els.textInput.value, true);
   });
 
   els.textInput.addEventListener('keydown', function (e) {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (e.key !== 'Enter') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      sendText(els.textInput.value);
+      if (!e.repeat) {
+        sendText(els.textInput.value, true);
+      }
+      return;
+    }
+    if (e.shiftKey || isCoarseTouchDevice()) {
+      return;
+    }
+    e.preventDefault();
+    if (!e.repeat) {
+      sendText(els.textInput.value, true);
     }
   });
 
@@ -1969,7 +2042,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode: 'key', authToken: keys.authToken })
         });
-        enterRoom(kData, seed, keys.roomKey);
+        await enterRoom(kData, seed, keys.roomKey);
         return;
       } catch (err) {
         showNotice(errorLabel(err), true);
@@ -1998,7 +2071,7 @@
           return;
         }
         var sKeys = await C().deriveKeysFromSeed(cachedSeed);
-        enterRoom(session, cachedSeed, sKeys.roomKey);
+        await enterRoom(session, cachedSeed, sKeys.roomKey);
       }
     } catch (_) {}
   }

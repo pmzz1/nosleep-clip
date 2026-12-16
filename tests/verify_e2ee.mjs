@@ -190,7 +190,15 @@ async function main() {
     });
 
     const secretMsg = '绝密私钥片段: sk-live-99887766-中文测试';
-    const encPayload = await C.encryptTextItem(keysA.roomKey, roomId1, secretMsg);
+    const devSecretA = C.generateDeviceSecret();
+    const tagRoom1A = await C.deriveRoomDeviceTag(roomId1, devSecretA);
+    const tagRoom1ARepeat = await C.deriveRoomDeviceTag(roomId1, devSecretA);
+    const tagOtherRoomA = await C.deriveRoomDeviceTag('ffffffffffffffffffffffffffffffff', devSecretA);
+    assert.match(tagRoom1A, /^[0-9a-f]{4}$/);
+    assert.equal(tagRoom1A, tagRoom1ARepeat, 'Device tag must stay stable within the same room');
+    assert.notEqual(tagRoom1A, tagOtherRoomA, 'Device tag must unlink across different rooms');
+
+    const encPayload = await C.encryptTextItem(keysA.roomKey, roomId1, secretMsg, tagRoom1A);
 
     // Ensure server rejects plaintext text
     const badTextRes = await reqJson(baseUrl, 'POST', `/api/rooms/${roomId1}/items/text`, tokA, {
@@ -202,17 +210,19 @@ async function main() {
     const goodTextRes = await reqJson(baseUrl, 'POST', `/api/rooms/${roomId1}/items/text`, tokA, encPayload);
     assert.equal(goodTextRes.status, 201);
     assert.equal(goodTextRes.data.item.text, undefined, 'Server DTO must contain zero plaintext');
+    assert.equal(goodTextRes.data.item.senderTag, undefined, 'Server DTO must not expose plaintext senderTag');
     assert.ok(!JSON.stringify(goodTextRes.data).includes('99887766'), 'Ciphertext leaked plaintext!');
 
     for (let i = 0; i < 30 && !wsBReceivedItem; i++) await sleep(50);
     assert.ok(wsBReceivedItem, 'WS B did not receive encrypted item_added');
-    const decryptedOnB = await C.decryptTextItem(
+    const decryptedRecOnB = await C.decryptTextRecord(
       keysB.roomKey,
       roomId1,
       wsBReceivedItem.iv,
       wsBReceivedItem.ciphertext
     );
-    assert.equal(decryptedOnB, secretMsg);
+    assert.equal(decryptedRecOnB.text, secretMsg);
+    assert.equal(decryptedRecOnB.senderTag, tagRoom1A);
 
     // Wrong key cannot decrypt
     const wrongKeys = await C.deriveKeysFromSeed(C.generateRandomSeed());
@@ -348,13 +358,15 @@ async function main() {
     assert.equal(badInit.status, 400);
     assert.equal(badInit.data.code, 'PLAINTEXT_REJECTED');
 
+    const hostSenderTag = await C.deriveRoomDeviceTag(roomId2, C.generateDeviceSecret());
     const prep = await C.prepareFileEncryption(
       randKeys.roomKey,
       roomId2,
       secretFilename,
       'application/octet-stream',
       plainBytes.length,
-      plainChunkSize
+      plainChunkSize,
+      hostSenderTag
     );
     const initRes = await reqJson(baseUrl, 'POST', `/api/rooms/${roomId2}/upload/init`, hostTok, {
       metaIv: prep.metaIv,
@@ -411,6 +423,7 @@ async function main() {
 
     const decMeta = await C.decryptFileMeta(randKeys.roomKey, roomId2, fileItem.metaIv, fileItem.encMeta);
     assert.equal(decMeta.filename, secretFilename);
+    assert.equal(decMeta.senderTag, hostSenderTag);
 
     const decryptedChunks = await Promise.all(
       Array.from({ length: decMeta.totalChunks }, async (_, idx) => {

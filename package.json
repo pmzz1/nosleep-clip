@@ -1,6 +1,6 @@
 {
   "name": "nosleep-clip",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Zero-knowledge end-to-end encrypted multi-device clipboard & chunked file transfer (Argon2id + CPace-Ristretto255 PAKE + AES-256-GCM)",
   "license": "MIT",
   "type": "module",

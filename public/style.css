@@ -373,6 +373,34 @@ pre,
   padding: 2px 10px;
 }
 
+.item-sender {
+  font-weight: 800;
+}
+
+.item-sender.is-self {
+  background: var(--accent);
+}
+
+.item-sender.is-peer-0 {
+  background: #d8f3ff;
+}
+
+.item-sender.is-peer-1 {
+  background: #ffe0ef;
+}
+
+.item-sender.is-peer-2 {
+  background: #dff7d6;
+}
+
+.item-sender.is-peer-3 {
+  background: #ebe2ff;
+}
+
+.item-sender.is-peer-4 {
+  background: #ffe8cc;
+}
+
 .item-actions {
   display: flex;
   flex-wrap: wrap;
