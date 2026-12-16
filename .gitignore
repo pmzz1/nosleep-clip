@@ -1,9 +1,45 @@
+# Node.js dependencies & package archives
 node_modules/
+.npm/
+*.tgz
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Ephemeral encrypted blob storage & test temporary directories
 data/
 _tmp_*/
+*.blob
+*.part
+
+# Environment & local secrets
 .env
 .env.*
+!.env.example
+
+# Runtime logs, test coverage & build caches
 *.log
 *.tar.gz
+coverage/
+.eslintcache
+*.tsbuildinfo
+
+# Workspace helper & agent process artifacts
+antigravity_process/
+.scratch/
+
+# Editor & IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating system metadata
 .DS_Store
+.AppleDouble
+._*
 Thumbs.db
+ehthumbs.db
+Desktop.ini
